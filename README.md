@@ -165,6 +165,25 @@ with dynamic, tenant-specific credentials can pass a managed
 `:service-client`; `clear-client-cache!` is available for credential rotation
 and test isolation.
 
+## Garbage collection sweeps
+
+`konserve.gc/sweep!` reads this store one List Blobs page at a time
+(`:page-size`, default 1000, at most 5000 per request) instead of listing every
+key first, and deletes through Azure Blob Batch, with at most 256 deletes per
+batch request. Batch deletion is not atomic: a blob that is already gone counts
+as deleted, sub-requests failing with 500 or 503 are resubmitted up to three
+times in all, and any other refused delete, such as a leased blob, is reported
+in `:failed` with its status and error code. A batch request that fails
+outright throws, unless some keys of the same call already have an outcome:
+then those outcomes are kept, and the keys of the failed request and of any
+unsubmitted requests are reported in `:failed` with the error.
+
+Batch requests are container-scoped, so they work with shared keys, Entra ID
+and container SAS tokens. A sweep through a SAS needs list permission for the
+pages, read permission for each key's metadata (without it, keys are skipped
+rather than swept), write permission for the batch request itself, and delete
+permission for the blobs it deletes.
+
 ## Authentication and permissions
 
 `DefaultAzureCredential` is used when `:account-name` is supplied. In Azure,
