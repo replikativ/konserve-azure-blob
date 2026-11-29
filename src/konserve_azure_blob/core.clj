@@ -794,6 +794,17 @@
       (.endsWith ^String name ".ksv.new")
       (.endsWith ^String name ".ksv.backup")))
 
+(defn- store-object-key
+  "The store key of blob `name` listed under `prefix`, or nil when the blob is
+   not one of this store's konserve objects. konserve store keys contain no
+   '/', so a deeper name belongs to a nested store path such as `parent/child`,
+   whose objects share the parent's listing prefix but not its keys."
+  [prefix name]
+  (when (konserve-object? name)
+    (let [key (subs name (count prefix))]
+      (when (neg? (.indexOf ^String key "/"))
+        key))))
+
 (defrecord AzureBlobContainer [service-client container-client container store-path etag-cache
                                batch-client]
   ;; Azure evaluates the precondition itself -- the If-Match rides on the
@@ -866,18 +877,16 @@
         (let [prefix (str store-path "/")]
           (doseq [name (list-object-names container-client prefix)
                   :when (or (= name (marker-name store-path))
-                            (konserve-object? name))]
+                            (store-object-key prefix name))]
             (delete-object! container-client name)))
         (reset! etag-cache {})))))
   (-keys [_ env]
     (async+sync
      (:sync? env) io-sync-translation
      (io-try-
-      (let [prefix (str store-path "/")
-            prefix-length (count prefix)]
+      (let [prefix (str store-path "/")]
         (into []
-              (comp (filter konserve-object?)
-                    (map #(subs % prefix-length)))
+              (keep #(store-object-key prefix %))
               (list-object-names container-client prefix))))))
 
   layout/PKeyPageBackingStore
@@ -888,14 +897,10 @@
      (:sync? env) io-sync-translation
      (io-try-
       (let [prefix (str store-path "/")
-            prefix-length (count prefix)
             limit (max 1 (min max-list-page-size
                               (long (or (:limit env) default-key-page-size))))
             {:keys [names cursor]} (list-object-page container-client prefix cursor limit)]
-        {:keys (into []
-                     (comp (filter konserve-object?)
-                           (map #(subs % prefix-length)))
-                     names)
+        {:keys (into [] (keep #(store-object-key prefix %)) names)
          :cursor cursor}))))
 
   layout/PBatchDeleteBackingStore

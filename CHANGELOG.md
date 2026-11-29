@@ -20,3 +20,6 @@
 - Support konserve 0.9.407's bounded GC sweeps: `konserve.gc/sweep!` reads one
   List Blobs page at a time and deletes through Azure Blob Batch (at most 256
   deletes per request), reporting refused deletes per key.
+- Fix key listing and `delete-store` for nested store paths: the store at
+  `parent` no longer lists, sweeps or deletes the objects of a store at
+  `parent/child` in the same container.

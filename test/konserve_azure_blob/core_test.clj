@@ -625,3 +625,51 @@
           (finally
             (store/release-store spec konserve-store {:sync? true})
             (store/delete-store spec {:sync? true})))))))
+
+(deftest nested-store-path-is-not-part-of-the-parent-test
+  (let [parent-path (str "parent-" (UUID/randomUUID))
+        parent-spec (assoc (test-spec) :store-path parent-path)
+        child-spec (assoc (test-spec) :store-path (str parent-path "/child"))
+        parent (store/create-store parent-spec {:sync? true})
+        child (store/create-store child-spec {:sync? true})]
+    (try
+      (k/assoc parent :shared :parent {:sync? true})
+      (k/assoc child :shared :child {:sync? true})
+      (k/assoc child :child-only :child {:sync? true})
+      (testing "a nested store's objects are neither keys nor pages of the parent"
+        (let [parent-keys (layout/-keys (:backing parent) {:sync? true})]
+          (is (= 1 (count parent-keys)))
+          (doseq [sync? [true false]]
+            (is (= (set parent-keys)
+                   (set (mapcat :keys (collect-pages (:backing parent) 1 sync?))))))))
+      (testing "sweeping the parent leaves the nested store alone"
+        (let [{:keys [deleted]} (sweep-through-pages-and-batches! parent #{} true)]
+          (is (= #{:shared} deleted)))
+        (is (= :child (k/get child :shared nil {:sync? true})))
+        (is (= :child (k/get child :child-only nil {:sync? true}))))
+      (testing "deleting the parent store leaves the nested store alone"
+        (store/delete-store parent-spec {:sync? true})
+        (is (true? (store/store-exists? child-spec {:sync? true})))
+        (is (= :child (k/get child :shared nil {:sync? true}))))
+      (finally
+        (store/release-store parent-spec parent {:sync? true})
+        (store/release-store child-spec child {:sync? true})
+        (store/delete-store parent-spec {:sync? true})
+        (store/delete-store child-spec {:sync? true})))))
+
+(deftest request-limits-test
+  (testing "Blob Batch takes at most 256 sub-requests"
+    (is (= 256 azure/max-batch-size)))
+  (testing "a page asks List Blobs for at most 5000 names, and at least one"
+    (let [requested (atom [])
+          spec (test-spec)
+          konserve-store (store/create-store spec {:sync? true})]
+      (try
+        (with-redefs-fn {#'azure/list-object-page
+                         (fn [_ _ _ limit] (swap! requested conj limit) {:names [] :cursor nil})}
+          #(doseq [limit [6000 5000 0 nil]]
+             (layout/-key-page-blobs (:backing konserve-store) nil {:sync? true :limit limit})))
+        (is (= [5000 5000 1 1000] @requested))
+        (finally
+          (store/release-store spec konserve-store {:sync? true})
+          (store/delete-store spec {:sync? true}))))))

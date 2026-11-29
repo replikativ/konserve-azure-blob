@@ -176,9 +176,10 @@ times in all, and any other refused delete, such as a leased blob, is reported
 in `:failed` with its status and error code. A failed batch request throws.
 
 Batch requests are container-scoped, so they work with shared keys, Entra ID
-and container SAS tokens. A SAS needs list permission for the pages, and write
-permission for the batch request itself as well as delete permission for the
-blobs it deletes.
+and container SAS tokens. A sweep through a SAS needs list permission for the
+pages, read permission for each key's metadata (without it, keys are skipped
+rather than swept), write permission for the batch request itself, and delete
+permission for the blobs it deletes.
 
 ## Authentication and permissions
 
