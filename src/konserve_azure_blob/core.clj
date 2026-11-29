@@ -334,9 +334,12 @@
        :error-code nil
        :message (or (ex-message e) (str (class e)))})))
 
-(defn- deleted-status? [status]
-  ;; 404 BlobNotFound: already gone, which is what the caller asked for.
-  (contains? #{202 404} status))
+(defn- deleted-outcome?
+  "Deleted, or already gone (404 BlobNotFound), which is what the caller asked
+   for. Another 404, such as ContainerNotFound, is a failure with a diagnostic."
+  [{:keys [status error-code]}]
+  (or (= 202 status)
+      (and (= 404 status) (= "BlobNotFound" error-code))))
 
 (defn- transient-status? [status]
   (contains? #{500 503} status))
@@ -359,7 +362,7 @@
   "Non-atomically delete the blobs `names` through Blob Batch, in requests of at
    most `max-batch-size` sub-requests. Returns {:deleted #{names} :failed {name
    diagnostic}} with every distinct name in exactly one category. A missing blob
-   (404) counts as deleted. Sub-requests failing with 500/503 are resubmitted up
+   (404 BlobNotFound) counts as deleted. Sub-requests failing with 500/503 are resubmitted up
    to `batch-sub-request-attempts` times in all. A failed batch request throws."
   [^BlobBatchClient batch-client ^BlobContainerClient container-client names]
   (reduce
@@ -370,9 +373,9 @@
                       (and (transient-status? status)
                            (< attempt batch-sub-request-attempts)))
              retry (into [] (comp (filter (comp retry? val)) (map key)) outcomes)
-             result (reduce (fn [result [name {:keys [status] :as outcome}]]
+             result (reduce (fn [result [name outcome]]
                               (cond
-                                (deleted-status? status) (update result :deleted conj name)
+                                (deleted-outcome? outcome) (update result :deleted conj name)
                                 (retry? outcome) result
                                 :else (assoc-in result [:failed name]
                                                 (assoc outcome :attempts attempt))))

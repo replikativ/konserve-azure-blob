@@ -475,6 +475,12 @@
             (is (= (set all-keys) (set paged)))
             (is (nil? (:cursor (peek pages))) "the scan ends with a nil cursor")
             (is (every? some? (map :cursor (pop pages))) "only the last page ends it"))))
+      (testing "a page whose objects are all filtered out is empty but not terminal"
+        ;; At one object per page, the store marker and the foreign object each
+        ;; fill a page that has no konserve key.
+        (let [pages (collect-pages backing 1 true)]
+          (is (some #(and (empty? (:keys %)) (some? (:cursor %))) pages))
+          (is (= (set (layout/-keys backing {:sync? true})) (set (mapcat :keys pages))))))
       (testing "the default limit lists a small store in one page"
         (let [page (layout/-key-page-blobs backing nil {:sync? true})]
           (is (= 8 (count (:keys page))))
@@ -542,6 +548,31 @@
               (is (raw-blob-exists? konserve-store leased) "the leased blob survives"))
             (finally
               (.releaseLease lease)))))
+      (testing "another 404, such as a missing container, is a failure"
+        (with-redefs-fn {#'azure/delete-batch!
+                         (fn [_ _ names]
+                           (into {} (map (fn [name] [name {:status 404 :error-code "ContainerNotFound"}])) names))}
+          #(let [{:keys [deleted failed]} (azure/delete-objects! nil nil ["a" "b"])]
+             (is (empty? deleted))
+             (is (= #{"a" "b"} (set (keys failed))))
+             (is (= "ContainerNotFound" (:error-code (get failed "a")))))))
+      (testing "transiently failed sub-requests are resubmitted, a bounded number of times"
+        (let [calls (atom [])]
+          (with-redefs-fn {#'azure/delete-batch!
+                           (fn [_ _ names]
+                             (swap! calls conj (set names))
+                             (into {} (map (fn [name]
+                                             [name (case name
+                                                     "ok" {:status 202}
+                                                     "flaky" (if (= 1 (count @calls))
+                                                               {:status 503 :error-code "ServerBusy"}
+                                                               {:status 202})
+                                                     "busy" {:status 503 :error-code "ServerBusy"})]))
+                                   names))}
+            #(is (= {:deleted #{"ok" "flaky"}
+                     :failed {"busy" {:status 503 :error-code "ServerBusy" :attempts 3}}}
+                    (azure/delete-objects! nil nil ["ok" "flaky" "busy"]))))
+          (is (= [#{"ok" "flaky" "busy"} #{"flaky" "busy"} #{"busy"}] @calls))))
       (testing "the store advertises native batch deletion"
         (is (k/batch-delete-capable? konserve-store)))
       (finally
