@@ -6,14 +6,16 @@
             [konserve.compliance-test :refer [compliance-test
                                               conditional-write-compliance-test]]
             [konserve.core :as k]
+            [konserve.gc :as gc]
             [konserve.impl.storage-layout :as layout]
             [konserve.store :as store])
   (:import [com.azure.core.credential AzureSasCredential]
            [com.azure.storage.blob.models ListBlobsOptions]
+           [com.azure.storage.blob.specialized BlobLeaseClientBuilder]
            [java.io InputStream StringReader]
            [java.nio ByteBuffer]
            [java.nio.charset StandardCharsets]
-           [java.util UUID]))
+           [java.util Date UUID]))
 
 (def emulator-base
   {:backend :azure-blob
@@ -412,3 +414,182 @@
         (finally
           (store/release-store spec st {:sync? true})
           (try (store/delete-store spec {:sync? true}) (catch Exception _ nil)))))))
+
+;; ---------------------------------------------------------------------------
+;; Paged key listing and Blob Batch deletion, as konserve.gc/sweep! uses them.
+
+(defn- put-raw-blob!
+  "Write a blob directly under the store's prefix, bypassing konserve."
+  [konserve-store store-key]
+  (let [{:keys [container-client store-path]} (:backing konserve-store)]
+    (azure/write-object! container-client (str store-path "/" store-key)
+                         (utf8-bytes "raw") nil)))
+
+(defn- raw-blob-exists? [konserve-store store-key]
+  (let [{:keys [container-client store-path]} (:backing konserve-store)]
+    (.exists (.getBlobClient container-client (str store-path "/" store-key)))))
+
+(defn- collect-pages
+  "Every page of a full paged scan, in order."
+  [backing limit sync?]
+  (loop [cursor nil pages []]
+    (let [env {:sync? sync? :limit limit}
+          page (if sync?
+                 (layout/-key-page-blobs backing cursor env)
+                 (<!! (layout/-key-page-blobs backing cursor env)))
+          pages (conj pages page)]
+      (when (instance? Throwable page) (throw page))
+      (if-let [cursor (:cursor page)]
+        (if (< (count pages) 1000)
+          (recur cursor pages)
+          (throw (ex-info "paged scan did not terminate" {:pages (count pages)})))
+        pages))))
+
+(deftest key-page-blobs-test
+  (let [spec (test-spec)
+        other-spec (test-spec)
+        konserve-store (store/create-store spec {:sync? true})
+        other-store (store/create-store other-spec {:sync? true})
+        backing (:backing konserve-store)]
+    (try
+      (testing "an empty store is one terminal, empty page"
+        (doseq [sync? [true false]]
+          (is (= [{:keys [] :cursor nil}] (collect-pages backing 3 sync?)))))
+      (doseq [i (range 7)]
+        (k/assoc konserve-store [:key i] i {:sync? true}))
+      ;; A konserve staging artifact and a foreign object under the same prefix,
+      ;; and another store in the same container.
+      (put-raw-blob! konserve-store "staged.ksv.new")
+      (put-raw-blob! konserve-store "foreign.txt")
+      (k/assoc other-store :other :value {:sync? true})
+      (doseq [sync? [true false]]
+        (testing (str "pages enumerate exactly the physical keys of -keys, sync? " sync?)
+          (let [all-keys (layout/-keys backing {:sync? true})
+                pages (collect-pages backing 3 sync?)
+                paged (mapcat :keys pages)]
+            (is (= 8 (count all-keys)) "seven values and the staging artifact")
+            (is (some #{"staged.ksv.new"} all-keys))
+            (is (<= 3 (count pages)) "the limit forces several pages")
+            (is (every? #(<= (count (:keys %)) 3) pages) "no page exceeds the limit")
+            (is (= (count all-keys) (count paged)) "no key is repeated")
+            (is (= (set all-keys) (set paged)))
+            (is (nil? (:cursor (peek pages))) "the scan ends with a nil cursor")
+            (is (every? some? (map :cursor (pop pages))) "only the last page ends it"))))
+      (testing "the default limit lists a small store in one page"
+        (let [page (layout/-key-page-blobs backing nil {:sync? true})]
+          (is (= 8 (count (:keys page))))
+          (is (nil? (:cursor page)))))
+      (testing "the store-level page API reads logical metadata page by page"
+        (is (k/paged-keys? konserve-store))
+        (let [page (k/key-page konserve-store nil {:sync? true :limit 4})]
+          (is (<= (count (:keys page)) 4))
+          (is (some? (:cursor page)))))
+      (finally
+        (store/release-store spec konserve-store {:sync? true})
+        (store/release-store other-spec other-store {:sync? true})
+        (store/delete-store spec {:sync? true})
+        (store/delete-store other-spec {:sync? true})))))
+
+(deftest batch-delete-blobs-test
+  (let [spec (test-spec)
+        konserve-store (store/create-store spec {:sync? true})
+        backing (:backing konserve-store)]
+    (try
+      (testing "deleted and missing keys both count as deleted, sync and async"
+        (doseq [sync? [true false]]
+          (let [present (mapv #(str "present-" sync? "-" % ".ksv") (range 3))
+                missing (str "missing-" sync? ".ksv")]
+            (doseq [key present] (put-raw-blob! konserve-store key))
+            (let [env {:sync? sync?}
+                  result (if sync?
+                           (layout/-batch-delete-blobs backing (conj present missing) env)
+                           (<!! (layout/-batch-delete-blobs backing (conj present missing) env)))]
+              (is (= {:deleted (set (conj present missing)) :failed {}} result))
+              (is (not-any? #(raw-blob-exists? konserve-store %) present))))))
+      (testing "an empty request makes no batch and accounts for nothing"
+        (is (= {:deleted #{} :failed {}}
+               (layout/-batch-delete-blobs backing [] {:sync? true}))))
+      (testing "more keys than one Blob Batch accepts are split into several requests"
+        (let [keys (mapv #(str "many-" % ".ksv") (range (+ azure/max-batch-size 44)))
+              submitted (atom [])
+              delete-batch! @#'azure/delete-batch!]
+          (doseq [key keys] (put-raw-blob! konserve-store key))
+          (with-redefs-fn {#'azure/delete-batch!
+                           (fn [client container names]
+                             (swap! submitted conj (count names))
+                             (delete-batch! client container names))}
+            #(is (= {:deleted (set keys) :failed {}}
+                    (layout/-batch-delete-blobs backing keys {:sync? true}))))
+          (is (= [azure/max-batch-size 44] @submitted))
+          (is (empty? (layout/-keys backing {:sync? true})))))
+      (testing "a sub-request the service refuses is reported failed, not deleted"
+        (let [leased "leased.ksv"
+              other "unleased.ksv"
+              _ (put-raw-blob! konserve-store leased)
+              _ (put-raw-blob! konserve-store other)
+              {:keys [container-client store-path]} backing
+              lease (.buildClient (BlobLeaseClientBuilder.)
+                                  (.getBlobClient container-client (str store-path "/" leased)))]
+          (.acquireLease lease -1)
+          (try
+            (let [{:keys [deleted failed]}
+                  (layout/-batch-delete-blobs backing [leased other] {:sync? true})]
+              (is (= #{other} deleted))
+              (is (= #{leased} (set (keys failed))))
+              (is (= 412 (:status (get failed leased))))
+              (is (string? (:error-code (get failed leased))))
+              (is (raw-blob-exists? konserve-store leased) "the leased blob survives"))
+            (finally
+              (.releaseLease lease)))))
+      (testing "the store advertises native batch deletion"
+        (is (k/batch-delete-capable? konserve-store)))
+      (finally
+        (store/release-store spec konserve-store {:sync? true})
+        (store/delete-store spec {:sync? true})))))
+
+(defn- sweep-through-pages-and-batches!
+  "Run konserve.gc/sweep! with small pages, refusing any full listing, and
+   return {:deleted .. :pages n :batches n}."
+  [konserve-store whitelist sync?]
+  (let [pages (atom 0)
+        batches (atom 0)
+        list-object-page @#'azure/list-object-page
+        delete-batch! @#'azure/delete-batch!]
+    (with-redefs-fn {#'azure/list-object-names
+                     (fn [& _] (throw (ex-info "full listing during a paged sweep" {})))
+                     #'azure/list-object-page
+                     (fn [& args] (swap! pages inc) (apply list-object-page args))
+                     #'azure/delete-batch!
+                     (fn [& args] (swap! batches inc) (apply delete-batch! args))}
+      (fn []
+        (let [cutoff (Date. (+ (System/currentTimeMillis) 1000))
+              opts {:sync? sync? :page-size 2}
+              deleted (if sync?
+                        (gc/sweep! konserve-store whitelist cutoff 3 opts)
+                        (<!! (gc/sweep! konserve-store whitelist cutoff 3 opts)))]
+          (when (instance? Throwable deleted) (throw deleted))
+          {:deleted deleted :pages @pages :batches @batches})))))
+
+(deftest gc-sweep-uses-pages-and-batch-delete-test
+  (doseq [sync? [true false]]
+    (testing (str "sync? " sync?)
+      (let [spec (test-spec)
+            konserve-store (store/create-store spec {:sync? true})
+            reachable #{[:root] [:node 1] [:node 3]}
+            unreachable #{[:node 0] [:node 2] [:node 4] [:node 5] [:node 6] [:garbage]}]
+        (try
+          (doseq [key (concat reachable unreachable)]
+            (k/assoc konserve-store key {:value key} {:sync? true}))
+          (let [{:keys [deleted pages batches]}
+                (sweep-through-pages-and-batches! konserve-store reachable sync?)]
+            (is (= unreachable deleted) "exactly the unreachable keys are deleted")
+            (is (<= 5 pages) "nine keys at two per page take at least five pages")
+            (is (pos? batches) "deletion went through Blob Batch"))
+          (is (= reachable (set (k/keys konserve-store {:sync? true}))))
+          (doseq [key reachable]
+            (is (= {:value key} (k/get konserve-store key nil {:sync? true}))))
+          (is (true? (store/store-exists? spec {:sync? true}))
+              "the store marker is not a key and survives the sweep")
+          (finally
+            (store/release-store spec konserve-store {:sync? true})
+            (store/delete-store spec {:sync? true})))))))

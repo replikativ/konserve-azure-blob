@@ -17,3 +17,6 @@
   executor saturation to callers.
 - Await asynchronous streaming callbacks, realize paged listings on the I/O
   executor, and avoid retaining stale ETags or payloads in exception data.
+- Support konserve 0.9.407's bounded GC sweeps: `konserve.gc/sweep!` reads one
+  List Blobs page at a time and deletes through Azure Blob Batch (at most 256
+  deletes per request), reporting refused deletes per key.

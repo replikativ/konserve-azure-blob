@@ -11,12 +11,14 @@
             [konserve.utils :refer [*default-sync-translation* async+sync]]
             [replikativ.logging :as log]
             [superv.async :refer [<?- go-try-]])
-  (:import [com.azure.core.util BinaryData Context]
+  (:import [com.azure.core.http.rest PagedResponse Response]
+           [com.azure.core.util BinaryData Context]
            [com.azure.identity DefaultAzureCredentialBuilder]
            [com.azure.storage.blob BlobClient BlobContainerClient BlobServiceClient
             BlobServiceClientBuilder BlobServiceVersion]
+           [com.azure.storage.blob.batch BlobBatch BlobBatchClient BlobBatchClientBuilder]
            [com.azure.storage.blob.models BlobRange BlobRequestConditions BlobStorageException
-            ListBlobsOptions]
+            BlobItem ListBlobsOptions]
            [com.azure.storage.blob.options BlobInputStreamOptions BlobParallelUploadOptions]
            [com.azure.storage.blob.specialized BlobInputStream]
            [java.io ByteArrayInputStream Closeable File FileInputStream InputStream
@@ -288,6 +290,100 @@
     ;; Azure iterator would fetch later pages on core.async's dispatch pool.
     (into [] (map #(.getName %))
           (iterator-seq (.iterator (.listBlobs container-client options nil))))))
+
+;; List Blobs returns at most 5000 entries per request.
+(def ^:const max-list-page-size 5000)
+(def ^:const default-key-page-size 1000)
+
+(defn- list-object-page
+  "One List Blobs request: at most `limit` names under `prefix`, starting at the
+   continuation marker `cursor` (nil for the first page). The returned cursor is
+   nil once the listing is complete."
+  [^BlobContainerClient container-client prefix cursor limit]
+  (let [options (doto (ListBlobsOptions.)
+                  (.setPrefix prefix)
+                  (.setMaxResultsPerPage (int limit)))
+        ^PagedResponse page (-> (.listBlobs container-client options ^String cursor nil)
+                                (.iterableByPage)
+                                (.iterator)
+                                (.next))]
+    {:names (into [] (map #(.getName ^BlobItem %)) (.getValue page))
+     :cursor (not-empty (.getContinuationToken page))}))
+
+;; Blob Batch accepts at most 256 sub-requests per batch request.
+(def ^:const max-batch-size 256)
+;; Sub-requests that the service failed transiently are resubmitted this many
+;; times; the SDK's retry policy only covers the outer batch request.
+(def ^:const batch-sub-request-attempts 3)
+
+(defn- sub-response-status
+  "The outcome of one batch sub-request: {:status s} on the expected 202, or a
+   diagnostic {:status s :error-code c :message m}. The SDK throws the
+   sub-request's BlobStorageException when its status is not 202."
+  [^Response response]
+  (try
+    {:status (.getStatusCode response)}
+    (catch BlobStorageException e
+      {:status (.getStatusCode e)
+       :error-code (some-> (.getErrorCode e) str)
+       :message (ex-message e)})
+    (catch Exception e
+      ;; No sub-response arrived for this operation, or a failed one without an
+      ;; error body. Its outcome is unknown, so it is not reported as deleted.
+      {:status nil
+       :error-code nil
+       :message (or (ex-message e) (str (class e)))})))
+
+(defn- deleted-status? [status]
+  ;; 404 BlobNotFound: already gone, which is what the caller asked for.
+  (contains? #{202 404} status))
+
+(defn- transient-status? [status]
+  (contains? #{500 503} status))
+
+(defn- delete-batch!
+  "Delete `names` (at most `max-batch-size`) with one Blob Batch request.
+   Returns {name outcome} with one entry per name; a transport or batch-level
+   failure throws."
+  [^BlobBatchClient batch-client ^BlobContainerClient container-client names]
+  (let [^BlobBatch batch (.getBlobBatch batch-client)
+        responses (mapv (fn [name]
+                          ;; The blob URL is already percent-encoded, which the
+                          ;; batch sub-request path requires.
+                          [name (.deleteBlob batch ^String (.getBlobUrl (blob-client container-client name)))])
+                        names)]
+    (.submitBatchWithResponse batch-client batch false nil Context/NONE)
+    (into {} (map (fn [[name response]] [name (sub-response-status response)])) responses)))
+
+(defn delete-objects!
+  "Non-atomically delete the blobs `names` through Blob Batch, in requests of at
+   most `max-batch-size` sub-requests. Returns {:deleted #{names} :failed {name
+   diagnostic}} with every distinct name in exactly one category. A missing blob
+   (404) counts as deleted. Sub-requests failing with 500/503 are resubmitted up
+   to `batch-sub-request-attempts` times in all. A failed batch request throws."
+  [^BlobBatchClient batch-client ^BlobContainerClient container-client names]
+  (reduce
+   (fn [result chunk]
+     (loop [pending (vec chunk) attempt 1 result result]
+       (let [outcomes (delete-batch! batch-client container-client pending)
+             retry? (fn [{:keys [status]}]
+                      (and (transient-status? status)
+                           (< attempt batch-sub-request-attempts)))
+             retry (into [] (comp (filter (comp retry? val)) (map key)) outcomes)
+             result (reduce (fn [result [name {:keys [status] :as outcome}]]
+                              (cond
+                                (deleted-status? status) (update result :deleted conj name)
+                                (retry? outcome) result
+                                :else (assoc-in result [:failed name]
+                                                (assoc outcome :attempts attempt))))
+                            result
+                            outcomes)]
+         (if (seq retry)
+           (do (Thread/sleep (long (* 100 attempt)))
+               (recur retry (inc attempt) result))
+           result))))
+   {:deleted #{} :failed {}}
+   (partition-all max-batch-size (distinct names))))
 
 (defn- io-thread-factory []
   (let [counter (java.util.concurrent.atomic.AtomicInteger.)]
@@ -695,7 +791,8 @@
       (.endsWith ^String name ".ksv.new")
       (.endsWith ^String name ".ksv.backup")))
 
-(defrecord AzureBlobContainer [service-client container-client container store-path etag-cache]
+(defrecord AzureBlobContainer [service-client container-client container store-path etag-cache
+                               batch-client]
   ;; Azure evaluates the precondition itself -- the If-Match rides on the
   ;; upload request -- so the guarantee does not depend on any lock of ours.
   ;; Reach and mechanism are separate questions; this marker answers the second.
@@ -778,7 +875,37 @@
         (into []
               (comp (filter konserve-object?)
                     (map #(subs % prefix-length)))
-              (list-object-names container-client prefix)))))))
+              (list-object-names container-client prefix))))))
+
+  layout/PKeyPageBackingStore
+  (-key-page-blobs [_ cursor env]
+    ;; The same physical keys as `-keys`, one List Blobs request at a time. The
+    ;; filter may leave a page short or empty while the cursor continues.
+    (async+sync
+     (:sync? env) io-sync-translation
+     (io-try-
+      (let [prefix (str store-path "/")
+            prefix-length (count prefix)
+            limit (max 1 (min max-list-page-size
+                              (long (or (:limit env) default-key-page-size))))
+            {:keys [names cursor]} (list-object-page container-client prefix cursor limit)]
+        {:keys (into []
+                     (comp (filter konserve-object?)
+                           (map #(subs % prefix-length)))
+                     names)
+         :cursor cursor}))))
+
+  layout/PBatchDeleteBackingStore
+  (-batch-delete-blobs [_ store-keys env]
+    (async+sync
+     (:sync? env) io-sync-translation
+     (io-try-
+      (let [name->key (into {} (map (fn [k] [(blob-name store-path k) k])) store-keys)
+            {:keys [deleted failed]} (delete-objects! @batch-client container-client
+                                                      (keys name->key))]
+        (swap! etag-cache #(apply dissoc % deleted))
+        {:deleted (into #{} (map name->key) deleted)
+         :failed (into {} (map (fn [[name diagnostic]] [(name->key name) diagnostic])) failed)})))))
 
 (extend-type AzureBlobContainer
   PReadMissSafe)
@@ -789,11 +916,14 @@
     (when-not (and (string? container) (not-empty container))
       (throw (ex-info "Azure Blob Storage requires a non-empty :container."
                       {:type :invalid-azure-blob-config})))
-    (->AzureBlobContainer client
-                          (.getBlobContainerClient client container)
-                          container
-                          (spec->store-path spec)
-                          (atom {}))))
+    (let [container-client (.getBlobContainerClient client container)]
+      (->AzureBlobContainer client
+                            container-client
+                            container
+                            (spec->store-path spec)
+                            (atom {})
+                            ;; Container-scoped, so it also works with container SAS.
+                            (delay (.buildClient (BlobBatchClientBuilder. ^BlobContainerClient container-client)))))))
 
 (defn connect-store
   "Connect a DefaultStore to Azure Blob Storage. The multimethod API should be
