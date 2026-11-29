@@ -383,8 +383,15 @@
                              result
                              outcomes)]
           (if (seq retry)
-            (do (Thread/sleep (long (* 100 attempt)))
-                (recur retry (inc attempt) result))
+            (if-let [interrupted (try
+                                   (Thread/sleep (long (* 100 attempt)))
+                                   nil
+                                   (catch InterruptedException e
+                                     (.interrupt (Thread/currentThread))
+                                     e))]
+              ;; Stop like a failed request, keeping what is confirmed.
+              {:result result :error interrupted :pending retry}
+              (recur retry (inc attempt) result))
             {:result result}))))))
 
 (defn delete-objects!
