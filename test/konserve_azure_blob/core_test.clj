@@ -556,6 +556,26 @@
              (is (empty? deleted))
              (is (= #{"a" "b"} (set (keys failed))))
              (is (= "ContainerNotFound" (:error-code (get failed "a")))))))
+      (testing "a failed batch request throws, unless earlier requests confirmed outcomes"
+        (let [boom (ex-info "connection reset" {})
+              names (mapv #(str "n" %) (range (+ (* 2 azure/max-batch-size) 3)))]
+          (with-redefs-fn {#'azure/delete-batch! (fn [_ _ _] (throw boom))}
+            #(is (identical? boom (try (azure/delete-objects! nil nil names)
+                                       (catch Exception e e)))))
+          (let [calls (atom 0)]
+            (with-redefs-fn {#'azure/delete-batch!
+                             (fn [_ _ chunk]
+                               (if (= 1 (swap! calls inc))
+                                 (into {} (map (fn [name] [name {:status 202}])) chunk)
+                                 (throw boom)))}
+              #(let [{:keys [deleted failed]} (azure/delete-objects! nil nil names)]
+                 (is (= (set (take azure/max-batch-size names)) deleted)
+                     "the first request's confirmed deletions are kept")
+                 (is (= (set (drop azure/max-batch-size names)) (set (keys failed)))
+                     "the failed request's and the unsubmitted names are failed")
+                 (is (= {:status nil :error-code nil :message "connection reset" :outcome :unknown}
+                        (get failed (peek names))))))
+            (is (= 2 @calls) "no request follows the failed one"))))
       (testing "transiently failed sub-requests are resubmitted, a bounded number of times"
         (let [calls (atom [])]
           (with-redefs-fn {#'azure/delete-batch!
