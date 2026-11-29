@@ -360,26 +360,32 @@
 
 (defn- delete-chunk!
   "Delete one chunk of at most `max-batch-size` names into `result`,
-   resubmitting transiently failed sub-requests."
+   resubmitting transiently failed sub-requests. Returns {:result r}, or
+   {:result r :error e :pending names} when a request failed outright, with
+   `r` holding every outcome confirmed before it."
   [batch-client container-client chunk result]
   (loop [pending (vec chunk) attempt 1 result result]
-    (let [outcomes (delete-batch! batch-client container-client pending)
-          retry? (fn [{:keys [status]}]
-                   (and (transient-status? status)
-                        (< attempt batch-sub-request-attempts)))
-          retry (into [] (comp (filter (comp retry? val)) (map key)) outcomes)
-          result (reduce (fn [result [name outcome]]
-                           (cond
-                             (deleted-outcome? outcome) (update result :deleted conj name)
-                             (retry? outcome) result
-                             :else (assoc-in result [:failed name]
-                                             (assoc outcome :attempts attempt))))
-                         result
-                         outcomes)]
-      (if (seq retry)
-        (do (Thread/sleep (long (* 100 attempt)))
-            (recur retry (inc attempt) result))
-        result))))
+    (let [outcomes (try
+                     (delete-batch! batch-client container-client pending)
+                     (catch Exception e e))]
+      (if (instance? Exception outcomes)
+        {:result result :error outcomes :pending pending}
+        (let [retry? (fn [{:keys [status]}]
+                       (and (transient-status? status)
+                            (< attempt batch-sub-request-attempts)))
+              retry (into [] (comp (filter (comp retry? val)) (map key)) outcomes)
+              result (reduce (fn [result [name outcome]]
+                               (cond
+                                 (deleted-outcome? outcome) (update result :deleted conj name)
+                                 (retry? outcome) result
+                                 :else (assoc-in result [:failed name]
+                                                 (assoc outcome :attempts attempt))))
+                             result
+                             outcomes)]
+          (if (seq retry)
+            (do (Thread/sleep (long (* 100 attempt)))
+                (recur retry (inc attempt) result))
+            {:result result}))))))
 
 (defn delete-objects!
   "Non-atomically delete the blobs `names` through Blob Batch, in requests of at
@@ -388,34 +394,34 @@
    (404 BlobNotFound) counts as deleted. Sub-requests failing with 500/503 are
    resubmitted up to `batch-sub-request-attempts` times in all.
 
-   A batch request that fails outright throws when nothing has been accounted
-   for yet. After earlier requests have confirmed outcomes, it does not discard
-   them: the failed request's names and all names not yet submitted are
-   reported in :failed with the error, as their outcome is unknown."
+   A batch request that fails outright throws when no name has an outcome yet.
+   Otherwise the outcomes already known are kept, and the names of the failed
+   request and of all requests not yet submitted are reported in :failed with
+   the error, as their outcome is unknown."
   [^BlobBatchClient batch-client ^BlobContainerClient container-client names]
   (loop [[chunk & chunks] (partition-all max-batch-size (distinct names))
          result {:deleted #{} :failed {}}]
     (if-not chunk
       result
-      (let [next-result (try
-                          (delete-chunk! batch-client container-client chunk result)
-                          (catch Exception e
-                            (if (and (empty? (:deleted result)) (empty? (:failed result)))
-                              (throw e)
-                              e)))]
-        (if (instance? Exception next-result)
+      (let [{:keys [result error pending]} (delete-chunk! batch-client container-client chunk result)]
+        (cond
+          (nil? error)
+          (recur chunks result)
+
+          (and (empty? (:deleted result)) (empty? (:failed result)))
+          (throw error)
+
+          :else
           (let [diagnostic {:status nil
-                            :error-code (when (instance? BlobStorageException next-result)
-                                          (some-> (.getErrorCode ^BlobStorageException next-result) str))
-                            :message (or (ex-message next-result) (str (class next-result)))
+                            :error-code (when (instance? BlobStorageException error)
+                                          (some-> (.getErrorCode ^BlobStorageException error) str))
+                            :message (or (ex-message error) (str (class error)))
                             :outcome :unknown}]
-            ;; `result` holds only earlier chunks, so these names are new to it.
-            ;; A chunk whose retry request failed is reported whole: even its
-            ;; first-attempt deletions are not claimed.
+            ;; `pending` and the unsubmitted chunks hold exactly the names
+            ;; without an outcome in `result`.
             (update result :failed into
                     (comp cat (map (fn [name] [name diagnostic])))
-                    (cons chunk chunks)))
-          (recur chunks next-result))))))
+                    (cons pending chunks))))))))
 
 (defn- io-thread-factory []
   (let [counter (java.util.concurrent.atomic.AtomicInteger.)]

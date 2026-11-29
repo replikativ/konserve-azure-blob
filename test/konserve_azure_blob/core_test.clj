@@ -575,7 +575,19 @@
                      "the failed request's and the unsubmitted names are failed")
                  (is (= {:status nil :error-code nil :message "connection reset" :outcome :unknown}
                         (get failed (peek names))))))
-            (is (= 2 @calls) "no request follows the failed one"))))
+            (is (= 2 @calls) "no request follows the failed one"))
+          (testing "within one chunk, when a resubmission fails"
+            (let [calls (atom 0)]
+              (with-redefs-fn {#'azure/delete-batch!
+                               (fn [_ _ chunk]
+                                 (if (= 1 (swap! calls inc))
+                                   {"a" {:status 202} "b" {:status 503 :error-code "ServerBusy"}}
+                                   (throw boom)))}
+                #(is (= {:deleted #{"a"}
+                         :failed {"b" {:status nil :error-code nil :message "connection reset"
+                                       :outcome :unknown}}}
+                        (azure/delete-objects! nil nil ["a" "b"]))
+                     "the first attempt's deletion is kept"))))))
       (testing "transiently failed sub-requests are resubmitted, a bounded number of times"
         (let [calls (atom [])]
           (with-redefs-fn {#'azure/delete-batch!

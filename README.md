@@ -174,8 +174,8 @@ batch request. Batch deletion is not atomic: a blob that is already gone counts
 as deleted, sub-requests failing with 500 or 503 are resubmitted up to three
 times in all, and any other refused delete, such as a leased blob, is reported
 in `:failed` with its status and error code. A batch request that fails
-outright throws, unless earlier requests of the same call already confirmed
-deletions: then those are kept, and the keys of the failed and of any
+outright throws, unless some keys of the same call already have an outcome:
+then those outcomes are kept, and the keys of the failed request and of any
 unsubmitted requests are reported in `:failed` with the error.
 
 Batch requests are container-scoped, so they work with shared keys, Entra ID
