@@ -528,8 +528,9 @@
               _ (put-raw-blob! konserve-store leased)
               _ (put-raw-blob! konserve-store other)
               {:keys [container-client store-path]} backing
-              lease (.buildClient (BlobLeaseClientBuilder.)
-                                  (.getBlobClient container-client (str store-path "/" leased)))]
+              lease (-> (BlobLeaseClientBuilder.)
+                        (.blobClient (.getBlobClient container-client (str store-path "/" leased)))
+                        (.buildClient))]
           (.acquireLease lease -1)
           (try
             (let [{:keys [deleted failed]}
@@ -585,7 +586,7 @@
             (is (= unreachable deleted) "exactly the unreachable keys are deleted")
             (is (<= 5 pages) "nine keys at two per page take at least five pages")
             (is (pos? batches) "deletion went through Blob Batch"))
-          (is (= reachable (set (k/keys konserve-store {:sync? true}))))
+          (is (= reachable (set (map :key (k/keys konserve-store {:sync? true})))))
           (doseq [key reachable]
             (is (= {:value key} (k/get konserve-store key nil {:sync? true}))))
           (is (true? (store/store-exists? spec {:sync? true}))
