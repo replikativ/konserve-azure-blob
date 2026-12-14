@@ -7,6 +7,7 @@
             [konserve.impl.storage-layout :as layout
              :refer [PBackingBlob PBackingLock PBackingStore PReadMissSafe PStreamingBinaryWrite
                      -delete-store store-key-not-found-ex]]
+            [konserve.secret :as secret]
             [konserve.store :as store]
             [konserve.utils :refer [*default-sync-translation* async+sync]]
             [replikativ.logging :as log]
@@ -24,8 +25,7 @@
            [java.io ByteArrayInputStream Closeable File FileInputStream InputStream
             PushbackReader Reader SequenceInputStream]
            [java.nio.charset StandardCharsets]
-           [java.security MessageDigest]
-           [java.util Arrays Base64 Collections LinkedHashMap]
+           [java.util Arrays Collections LinkedHashMap]
            [java.util.concurrent ArrayBlockingQueue ExecutorService RejectedExecutionException
             ThreadFactory ThreadPoolExecutor ThreadPoolExecutor$AbortPolicy TimeUnit]))
 
@@ -59,7 +59,13 @@
             version (or service-version default-service-version)]
         (.serviceVersion builder version)
         (if connection-string
-          (.connectionString builder connection-string)
+          (let [value (secret/reveal connection-string)]
+            (try
+              (.connectionString builder ^String value)
+              (catch IllegalArgumentException _
+                ;; The SDK can include the input in a parsing error.
+                (throw (ex-info "Invalid Azure Blob connection string."
+                                {:type :invalid-azure-blob-config})))))
           (let [endpoint (or endpoint
                              (when account-name (endpoint-for-account account-name))
                              (throw (ex-info "Azure Blob Storage requires :account-name, :endpoint, :connection-string, or :service-client."
@@ -74,15 +80,13 @@
     (removeEldestEntry [_]
       (> (.size ^LinkedHashMap this) max-cached-clients))))
 
-(defn- sha-256 [^String value]
-  (.encodeToString (Base64/getEncoder)
-                   (.digest (MessageDigest/getInstance "SHA-256")
-                            (.getBytes value StandardCharsets/UTF_8))))
-
-(defn- client-key [spec]
-  (cond-> (select-keys spec [:endpoint :account-name :credential :service-version])
-    (:connection-string spec)
-    (assoc :connection-string-sha-256 (sha-256 (:connection-string spec)))))
+(defn- client-key [{:keys [connection-string] :as spec}]
+  ;; Resolve once per acquisition. A rotated reference selects a new client,
+  ;; and the delayed builder uses the same value as the cache lookup.
+  (if connection-string
+    (assoc (select-keys spec [:service-version])
+           :connection-string (secret/secret (secret/reveal connection-string)))
+    (select-keys spec [:endpoint :account-name :credential :service-version])))
 
 (defn service-client
   "Return an injected client or a shared client for this endpoint and credential set."
@@ -91,7 +95,7 @@
       (let [key (client-key spec)
             cached (locking client-cache
                      (or (.get client-cache key)
-                         (let [candidate (delay (build-service-client spec))]
+                         (let [candidate (delay (build-service-client key))]
                            (.put client-cache key candidate)
                            candidate)))]
         (try
@@ -975,11 +979,7 @@
                             ;; Container-scoped, so it also works with container SAS.
                             (delay (.buildClient (BlobBatchClientBuilder. ^BlobContainerClient container-client)))))))
 
-(defn connect-store
-  "Connect a DefaultStore to Azure Blob Storage. The multimethod API should be
-   preferred by applications; this lower-level entry point retains the sibling
-   backends' direct API."
-  [spec & {:keys [opts] :or {opts {:sync? true}}}]
+(defn- open-store [spec store-backing opts]
   (let [merged-config (merge {:sync-blob? true
                               :in-place? true
                               :no-backup? true
@@ -994,7 +994,15 @@
                                     #(merge {:serializer :FressianSerializer} %))
                          (update :buffer-size #(or % default-buffer-size))
                          (assoc :opts opts))]
-    (connect-default-store (backing spec) store-config)))
+    (connect-default-store store-backing store-config)))
+
+(defn connect-store
+  "Connect a DefaultStore to Azure Blob Storage. The multimethod API should be
+   preferred by applications; this lower-level entry point retains the sibling
+   backends' direct API."
+  [spec & {:keys [opts] :or {opts {:sync? true}}}]
+  (let [spec (store/wrap-credentials spec)]
+    (open-store spec (backing spec) opts)))
 
 (defn delete-store [spec & {:keys [opts] :or {opts {:sync? true}}}]
   (-delete-store (backing spec) opts))
@@ -1005,6 +1013,8 @@
     (if (:sync? env)
       (release!)
       (go-try- (release!)))))
+
+(defmethod store/-secret-aware? :azure-blob [_] true)
 
 (defmethod store/-connect-store :azure-blob
   [{:keys [container id] :as config} opts]
@@ -1018,7 +1028,7 @@
         (throw (ex-info (str "Azure Blob konserve store does not exist: "
                              container "/" (spec->store-path spec))
                         {:type :store-not-found :container container :id id})))
-      (<?- (connect-store spec :opts opts))))))
+      (<?- (open-store spec store-backing opts))))))
 
 (defmethod store/-create-store :azure-blob
   [{:keys [container id] :as config} opts]
@@ -1032,15 +1042,19 @@
         (throw (ex-info (str "Azure Blob konserve store already exists: "
                              container "/" (spec->store-path spec))
                         {:type :store-already-exists :container container :id id})))
-      (<?- (connect-store spec :opts opts))))))
+      (<?- (open-store spec store-backing opts))))))
 
 (defmethod store/-store-exists? :azure-blob
   [config opts]
-  (layout/-store-exists? (backing (dissoc config :backend)) opts))
+  (async+sync
+   (:sync? opts) *default-sync-translation*
+   (go-try- (<?- (layout/-store-exists? (backing (dissoc config :backend)) opts)))))
 
 (defmethod store/-delete-store :azure-blob
   [config opts]
-  (delete-store (dissoc config :backend) :opts opts))
+  (async+sync
+   (:sync? opts) *default-sync-translation*
+   (go-try- (<?- (delete-store (dissoc config :backend) :opts opts)))))
 
 (defmethod store/-release-store :azure-blob
   [_config store-instance opts]

@@ -8,6 +8,7 @@
             [konserve.core :as k]
             [konserve.gc :as gc]
             [konserve.impl.storage-layout :as layout]
+            [konserve.secret :as secret]
             [konserve.store :as store])
   (:import [com.azure.core.credential AzureSasCredential]
            [com.azure.storage.blob.models ListBlobsOptions]
@@ -313,6 +314,44 @@
         (store/release-store spec store-a {:sync? true})
         (store/release-store spec store-b {:sync? true})
         (store/delete-store spec {:sync? true})))))
+
+(deftest connection-string-credentials-test
+  (let [calls (atom 0)
+        value (:connection-string emulator-base)
+        ref (secret/from-fn #(do (swap! calls inc) value))
+        spec (assoc (test-spec) :connection-string ref)
+        opts {:sync? true}]
+    (is (store/-secret-aware? :azure-blob))
+    (is (identical? (azure/service-client emulator-base)
+                    (azure/service-client {:connection-string (secret/secret value)})))
+    (let [created (store/create-store spec opts)]
+      (try
+        (is (= 1 @calls))
+        (is (not (.contains (pr-str created) value)))
+        (k/assoc created :key :value opts)
+        (finally (store/release-store spec created opts))))
+    (is (= 1 @calls))
+    (try
+      (let [connected (store/connect-store spec opts)]
+        (try
+          (is (= 2 @calls))
+          (is (= :value (k/get connected :key nil opts)))
+          (finally (store/release-store spec connected opts))))
+      (finally (store/delete-store spec opts)))
+    (is (not (store/store-exists? spec opts)))))
+
+(deftest connection-string-rotation-test
+  (let [value (atom "UseDevelopmentStorage=true")
+        spec {:connection-string (secret/from-fn #(deref value))}
+        original (azure/service-client spec)]
+    (reset! value "UseDevelopmentStorage=true;DevelopmentStorageProxyUri=http://localhost")
+    (is (not (identical? original (azure/service-client spec))))
+    (reset! value "invalid-example")
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Invalid Azure Blob connection string"
+                          (azure/service-client spec)))
+    (is (identical? original (azure/service-client (assoc spec :service-client original))))
+    (is (thrown? clojure.lang.ExceptionInfo
+                 (azure/service-client {:connection-string (secret/data-ref {:env "EXAMPLE"})})))))
 
 (deftest caches-and-queues-are-bounded-test
   (azure/clear-client-cache!)
@@ -705,3 +744,12 @@
         (finally
           (store/release-store spec konserve-store {:sync? true})
           (store/delete-store spec {:sync? true}))))))
+
+(deftest unapproved-connection-reference-test
+  (let [spec (assoc (test-spec) :connection-string (secret/data-ref {:env "EXAMPLE"}))]
+    (doseq [operation [store/create-store store/connect-store store/store-exists? store/delete-store]]
+      (is (= ::secret/ref-not-approved
+             (exception-type (try (operation spec {:sync? true})
+                                  (catch Exception e e)))))
+      (is (= ::secret/ref-not-approved
+             (exception-type (<!! (operation spec {:sync? false}))))))))
