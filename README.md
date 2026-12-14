@@ -45,6 +45,12 @@ The configuration alternatives, in precedence order, are:
 - `:endpoint` plus `:credential`
 - `:account-name` plus `DefaultAzureCredential`
 
+For a connection string, use `:connection-string (konserve.secret/ref {:env "AZURE_STORAGE_CONNECTION_STRING"})`
+or wrap a literal with `konserve.secret/secret`. Plain strings still work.
+Each create or connect resolves a reference once. A different value selects
+a new client on the next open. The `:credential` option takes an Azure SDK
+credential object, such as `DefaultAzureCredential`.
+
 `:container` defaults to `"konserve"`. Each `:id` gets an isolated prefix in
 the same container; `:store-path` can be used instead when a non-UUID path is
 needed. Deleting a store removes only that prefix's konserve objects and marker,

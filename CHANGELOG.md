@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Accept Konserve 0.9.417 secrets and references for `:connection-string`.
+  Reopening a store picks up a rotated connection string.
 - Add the `:azure-blob` konserve backend.
 - Support Azure Identity, connection strings, explicit credentials, and
   injected service clients.
