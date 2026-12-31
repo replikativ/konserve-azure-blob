@@ -958,6 +958,7 @@
               (list-object-names container-client prefix))))))
 
   layout/PConditionalDeleteBackingStore
+  (-conditional-delete? [_] true)
   (-delete-blob-if-unchanged [_ store-key env]
     (async+sync
      (:sync? env) io-sync-translation
