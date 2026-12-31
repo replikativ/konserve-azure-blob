@@ -18,8 +18,8 @@
            [com.azure.storage.blob BlobClient BlobContainerClient BlobServiceClient
             BlobServiceClientBuilder BlobServiceVersion]
            [com.azure.storage.blob.batch BlobBatch BlobBatchClient BlobBatchClientBuilder]
-           [com.azure.storage.blob.models BlobRange BlobRequestConditions BlobStorageException
-            BlobItem ListBlobsOptions]
+           [com.azure.storage.blob.models BlobErrorCode BlobRange BlobRequestConditions
+            BlobStorageException BlobItem ListBlobsOptions]
            [com.azure.storage.blob.options BlobInputStreamOptions BlobParallelUploadOptions]
            [com.azure.storage.blob.specialized BlobInputStream]
            [java.io ByteArrayInputStream Closeable File FileInputStream InputStream
@@ -275,6 +275,26 @@
     (boolean (.deleteIfExists (blob-client container-client name)))
     (catch BlobStorageException e
       (if (not-found? e) false (throw e)))))
+
+(defn- delete-object-conditional!
+  "Delete the blob only if its ETag is still `expected-etag`. Returns `:deleted`,
+   `:changed`, or `:absent` when the service reports the blob as gone. Azurite
+   answers a missing blob with 412 ConditionNotMet, so `:changed` includes that.
+
+   Decided by the error code and not by the status: a leased blob is a 412 too, and
+   a missing container a 404. Both stay errors. When the SDK retries a request
+   whose answer was lost, the first try may have deleted the blob; that is not
+   reported as `:deleted`."
+  [^BlobContainerClient container-client name expected-etag]
+  (try
+    (.deleteWithResponse (blob-client container-client name)
+                         nil (request-conditions expected-etag) nil Context/NONE)
+    :deleted
+    (catch BlobStorageException e
+      (condp = (.getErrorCode e)
+        BlobErrorCode/CONDITION_NOT_MET :changed
+        BlobErrorCode/BLOB_NOT_FOUND    :absent
+        (throw e)))))
 
 (defn- copy-object!
   "Copy through a bounded stream. This works with shared-key, SAS, and
@@ -755,6 +775,8 @@
                              :total-size (:total-size response)})))
           (reset! total-size (:total-size response))
           (reset! etag (:etag response))
+          ;; For a conditional delete: this blob is closed before it is deleted.
+          (some-> (:fence-cell env) (reset! (:etag response)))
           ;; Cache the ETag when this read is part of a FENCED exchange, and
           ;; only then.
           ;;
@@ -934,6 +956,27 @@
         (into []
               (keep #(store-object-key prefix %))
               (list-object-names container-client prefix))))))
+
+  layout/PConditionalDeleteBackingStore
+  (-delete-blob-if-unchanged [_ store-key env]
+    (async+sync
+     (:sync? env) io-sync-translation
+     (io-try-
+      (let [name (blob-name store-path store-key)
+            etag @(:fence-cell env)
+            _ (when-not etag
+                (throw (ex-info (str "Cannot honour :expected-revision: no ETag was read "
+                                     "for this key, so the delete cannot be made conditional.")
+                                {:type :konserve/conditional-write-unsupported
+                                 :key  name})))
+            result (delete-object-conditional! container-client name etag)]
+        (when-not (= :deleted result)
+          (throw (ex-info (str "Conditional delete rejected: the stored blob is not "
+                               "the one this delete was derived from.")
+                          (cond-> {:type     :konserve/revision-mismatch
+                                   :key      name
+                                   :expected (:expected-revision env)}
+                            (= :absent result) (assoc :actual absent)))))))))
 
   layout/PKeyPageBackingStore
   (-key-page-blobs [_ cursor env]
