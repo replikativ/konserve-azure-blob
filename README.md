@@ -133,6 +133,14 @@ How it works:
 4. Konserve reads the new value, reapplies the update function, and retries.
 5. Retrying stops when the write succeeds or the configured limit is reached.
 
+### Conditional deletes
+
+`k/dissoc` with `:expected-revision` deletes a key only if it still has that
+revision. The delete carries the ETag that was read in an `If-Match` condition, so
+Azure checks and deletes in one step. A blob that changed is a
+`:konserve/revision-mismatch`; a leased blob or a missing container stays an
+error of its own.
+
 The client pins Azure Blob service API `2025-11-05`, which Azurite 3.36.0
 implements. This backend does not depend on newer Blob features.
 
@@ -175,8 +183,11 @@ and test isolation.
 
 `konserve.gc/sweep!` reads this store one List Blobs page at a time
 (`:page-size`, default 1000, at most 5000 per request) instead of listing every
-key first, and deletes through Azure Blob Batch, with at most 256 deletes per
-batch request. Batch deletion is not atomic: a blob that is already gone counts
+key first. A key with a revision is deleted on its own, with a conditional
+delete, so that a key written again after the sweep listed it is kept; this takes
+two small range reads and one delete per key. Keys without a revision, and
+`k/batch-dissoc`, go through Azure Blob Batch, with at most 256 deletes per batch
+request. Batch deletion is not atomic: a blob that is already gone counts
 as deleted, sub-requests failing with 500 or 503 are resubmitted up to three
 times in all, and any other refused delete, such as a leased blob, is reported
 in `:failed` with its status and error code. A batch request that fails

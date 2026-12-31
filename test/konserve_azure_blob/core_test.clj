@@ -11,7 +11,7 @@
             [konserve.secret :as secret]
             [konserve.store :as store])
   (:import [com.azure.core.credential AzureSasCredential]
-           [com.azure.storage.blob.models ListBlobsOptions]
+           [com.azure.storage.blob.models BlobStorageException ListBlobsOptions]
            [com.azure.storage.blob.specialized BlobLeaseClientBuilder]
            [java.io InputStream StringReader]
            [java.nio ByteBuffer]
@@ -419,10 +419,74 @@
       (try
         (is (= :global (k/conditional-write-domain s))
             "Azure evaluates the precondition, so the domain reaches every writer")
+        (is (k/conditional-dissoc? s) "the contract must not pass by refusing deletes")
         (conditional-write-compliance-test s)
         (finally
           (store/release-store spec s {:sync? true})
           (try (store/delete-store spec {:sync? true}) (catch Exception _ nil)))))))
+
+(deftest conditional-delete-keeps-a-newer-value-test
+  (testing "another writer replaces or deletes the key after konserve read it for a
+            conditional delete and before Azure deletes. konserve's own check has
+            passed by then, so only the condition of the request can refuse."
+    (let [spec (test-spec)
+          opts {:sync? true}
+          s (store/create-store spec opts)
+          other (store/connect-store spec opts)
+          delete-object-conditional! @#'azure/delete-object-conditional!]
+      (try
+        (doseq [sync? [true false]
+                [change meanwhile] {:replaced #(k/assoc other % :newer opts)
+                                    :deleted #(k/dissoc other % opts)}
+                :let [key [:contested sync? change]
+                      delete! (fn [rev]
+                                (try (let [r (k/dissoc s key {:sync? sync? :expected-revision rev})]
+                                       (if sync? r (<!! r)))
+                                     (catch Exception e e)))]]
+          (k/assoc s key :read opts)
+          (let [rev (k/revision s key opts)
+                refusal (with-redefs-fn {#'azure/delete-object-conditional!
+                                         (fn [& args]
+                                           (meanwhile key)
+                                           (apply delete-object-conditional! args))}
+                          #(delete! rev))]
+            (is (= :konserve/revision-mismatch (exception-type refusal)))
+            (is (not (contains? (ex-data refusal) :actual))
+                "a 412 does not tell whether the blob is gone"))
+          (when (= :replaced change)
+            (is (= :newer (k/get s key nil opts)))
+            (is (true? (delete! (k/revision s key opts)))))
+          (is (false? (k/exists? s key opts)))
+          (k/assoc s key :again (assoc opts :expected-revision k/absent))
+          (is (= :again (k/get s key nil opts)) "the delete left nothing behind")
+          (is (empty? @(:etag-cache (:backing s)))))
+        (finally
+          (store/release-store spec s opts)
+          (store/release-store spec other opts)
+          (store/delete-store spec opts))))))
+
+(deftest conditional-delete-reports-other-refusals-as-errors-test
+  (let [spec (test-spec)
+        container (.getBlobContainerClient (azure/service-client spec) (:container spec))
+        name (str "leased/" (UUID/randomUUID))
+        delete! @#'azure/delete-object-conditional!
+        error-code (fn [container etag]
+                     (try (delete! container name etag)
+                          (catch BlobStorageException e (str (.getErrorCode e)))))]
+    (.createIfNotExists container)
+    (azure/write-object! container name (utf8-bytes "v1") nil)
+    (let [{:keys [etag]} (azure/read-object container name)
+          lease (-> (BlobLeaseClientBuilder.)
+                    (.blobClient (.getBlobClient container name))
+                    (.buildClient))]
+      (.acquireLease lease -1)
+      (is (= "LeaseIdMissing" (error-code container etag)) "a 412, but the blob did not change")
+      (.releaseLease lease)
+      (is (= :deleted (delete! container name etag)))
+      (is (= :changed (delete! container name etag)) "Azurite's 412 for a missing blob")
+      (is (= "ContainerNotFound"
+             (error-code (.getBlobContainerClient (azure/service-client spec) "no-such-container") etag))
+          "a 404, but not of the blob"))))
 
 (deftest azure-refuses-a-precondition-it-cannot-build-test
   (testing "an `:expected-revision` with no ETag to fence against must be REFUSED.
@@ -455,7 +519,8 @@
           (try (store/delete-store spec {:sync? true}) (catch Exception _ nil)))))))
 
 ;; ---------------------------------------------------------------------------
-;; Paged key listing and Blob Batch deletion, as konserve.gc/sweep! uses them.
+;; Paged key listing, conditional deletes and Blob Batch deletion, as
+;; konserve.gc/sweep! uses them.
 
 (defn- put-raw-blob!
   "Write a blob directly under the store's prefix, bypassing konserve."
@@ -650,20 +715,22 @@
         (store/release-store spec konserve-store {:sync? true})
         (store/delete-store spec {:sync? true})))))
 
-(defn- sweep-through-pages-and-batches!
+(defn- sweep-through-pages!
   "Run konserve.gc/sweep! with small pages, refusing any full listing, and
-   return {:deleted .. :pages n :batches n}."
+   return {:deleted .. :pages n :conditional-deletes n}."
   [konserve-store whitelist sync?]
   (let [pages (atom 0)
-        batches (atom 0)
+        conditional-deletes (atom 0)
         list-object-page @#'azure/list-object-page
-        delete-batch! @#'azure/delete-batch!]
+        delete-object-conditional! @#'azure/delete-object-conditional!]
     (with-redefs-fn {#'azure/list-object-names
                      (fn [& _] (throw (ex-info "full listing during a paged sweep" {})))
                      #'azure/list-object-page
                      (fn [& args] (swap! pages inc) (apply list-object-page args))
-                     #'azure/delete-batch!
-                     (fn [& args] (swap! batches inc) (apply delete-batch! args))}
+                     #'azure/delete-object-conditional!
+                     (fn [& args]
+                       (swap! conditional-deletes inc)
+                       (apply delete-object-conditional! args))}
       (fn []
         (let [cutoff (Date. (+ (System/currentTimeMillis) 1000))
               opts {:sync? sync? :page-size 2}
@@ -671,9 +738,9 @@
                         (gc/sweep! konserve-store whitelist cutoff 3 opts)
                         (<!! (gc/sweep! konserve-store whitelist cutoff 3 opts)))]
           (when (instance? Throwable deleted) (throw deleted))
-          {:deleted deleted :pages @pages :batches @batches})))))
+          {:deleted deleted :pages @pages :conditional-deletes @conditional-deletes})))))
 
-(deftest gc-sweep-uses-pages-and-batch-delete-test
+(deftest gc-sweep-uses-pages-and-conditional-deletes-test
   (doseq [sync? [true false]]
     (testing (str "sync? " sync?)
       (let [spec (test-spec)
@@ -683,11 +750,11 @@
         (try
           (doseq [key (concat reachable unreachable)]
             (k/assoc konserve-store key {:value key} {:sync? true}))
-          (let [{:keys [deleted pages batches]}
-                (sweep-through-pages-and-batches! konserve-store reachable sync?)]
+          (let [{:keys [deleted pages conditional-deletes]}
+                (sweep-through-pages! konserve-store reachable sync?)]
             (is (= unreachable deleted) "exactly the unreachable keys are deleted")
             (is (<= 5 pages) "nine keys at two per page take at least five pages")
-            (is (pos? batches) "deletion went through Blob Batch"))
+            (is (= (count unreachable) conditional-deletes)))
           (is (= reachable (set (map :key (k/keys konserve-store {:sync? true})))))
           (doseq [key reachable]
             (is (= {:value key} (k/get konserve-store key nil {:sync? true}))))
@@ -714,7 +781,7 @@
             (is (= (set parent-keys)
                    (set (mapcat :keys (collect-pages (:backing parent) 1 sync?))))))))
       (testing "sweeping the parent leaves the nested store alone"
-        (let [{:keys [deleted]} (sweep-through-pages-and-batches! parent #{} true)]
+        (let [{:keys [deleted]} (sweep-through-pages! parent #{} true)]
           (is (= #{:shared} deleted)))
         (is (= :child (k/get child :shared nil {:sync? true})))
         (is (= :child (k/get child :child-only nil {:sync? true}))))
