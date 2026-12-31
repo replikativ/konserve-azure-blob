@@ -5,7 +5,7 @@
 - Add conditional deletes: `k/dissoc` with `:expected-revision` sends the ETag in
   `If-Match`. `konserve.gc/sweep!` uses it to keep a key that was rewritten after
   it was listed, and deletes keys that have a revision one by one instead of
-  through Blob Batch. Requires konserve 0.9.429.
+  through Blob Batch. Requires konserve 0.9.430.
 - Accept Konserve 0.9.417 secrets and references for `:connection-string`.
   Reopening a store picks up a rotated connection string.
 - Add the `:azure-blob` konserve backend.
